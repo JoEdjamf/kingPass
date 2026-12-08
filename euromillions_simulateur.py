@@ -7,6 +7,11 @@ Usage :
     python3 euromillions_simulateur.py            # dernier tirage officiel (récupéré en ligne)
     python3 euromillions_simulateur.py --date 2026-12-04   # un tirage officiel précis
     python3 euromillions_simulateur.py 7 12 23 34 45 --etoiles 3 9   # combinaison au choix
+    python3 euromillions_simulateur.py --historique        # tous les tirages de l'année
+    python3 euromillions_simulateur.py --historique 2025   # ... d'une autre année
+
+L'historique est enregistré dans historique_euromillions_<année>.csv, à côté
+du script : il sert aussi de secours quand internet n'est pas disponible.
 
 Si les résultats officiels ne peuvent pas être récupérés (pas d'internet...),
 le script demande la combinaison au clavier.
@@ -25,7 +30,9 @@ import random
 import sys
 import time
 import urllib.request
+from collections import Counter
 from datetime import date, datetime
+from pathlib import Path
 
 NB_NUMEROS, MAX_NUMERO = 5, 50
 NB_ETOILES, MAX_ETOILE = 2, 12
@@ -140,30 +147,109 @@ def tirages_uk():
     return tirages
 
 
-def resultats_officiels(date_voulue=None):
-    """Renvoie le tirage officiel demandé (ou le plus récent), ou None."""
-    annee = (date_voulue or date.today()).year
+def fichier_historique(annee):
+    return Path(__file__).with_name(f"historique_euromillions_{annee}.csv")
+
+
+def lire_historique_local(annee):
+    """Historique déjà enregistré sur le disque (permet de travailler hors ligne)."""
+    fichier = fichier_historique(annee)
+    if not fichier.exists():
+        return []
+    with fichier.open(encoding="utf-8", newline="") as f:
+        return [{
+            "date": date.fromisoformat(l["date"]),
+            "numeros": [int(l[f"n{i}"]) for i in range(1, 6)],
+            "etoiles": [int(l[f"e{i}"]) for i in range(1, 3)],
+        } for l in csv.DictReader(f)]
+
+
+def enregistrer_historique(annee, tirages):
+    fichier = fichier_historique(annee)
+    with fichier.open("w", encoding="utf-8", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["date", "n1", "n2", "n3", "n4", "n5", "e1", "e2"])
+        for t in tirages:
+            w.writerow([t["date"].isoformat(), *t["numeros"], *t["etoiles"]])
+    return fichier
+
+
+def tirages_annee(annee, bavard=True):
+    """
+    Tous les tirages officiels connus de l'année, du plus ancien au plus récent.
+    Fusionne les sources en ligne et le fichier local, puis met à jour ce fichier.
+    """
     sources = [
         ("API EuroMillions", lambda: tirages_api(annee)),
         ("National Lottery", tirages_uk),
+        ("fichier local", lambda: lire_historique_local(annee)),
     ]
-    # Début d'année : le dernier tirage peut être dans l'année précédente.
-    if date_voulue is None:
-        sources.insert(1, ("API EuroMillions (année précédente)", lambda: tirages_api(annee - 1)))
-
+    par_date, en_ligne = {}, False
     for nom, charger in sources:
         try:
-            tirages = [t for t in charger()
-                       if len(t["numeros"]) == NB_NUMEROS and len(t["etoiles"]) == NB_ETOILES]
+            tirages = charger()
         except Exception as err:  # réseau, format inattendu...
-            print(f"  ⚠ {nom} indisponible ({err.__class__.__name__}: {err})")
+            if bavard:
+                print(f"  ⚠ {nom} indisponible ({err.__class__.__name__}: {err})")
             continue
-        if date_voulue:
-            tirages = [t for t in tirages if t["date"] == date_voulue]
-        if tirages:
-            return max(tirages, key=lambda t: t["date"]) | {"source": nom}
-        print(f"  ⚠ {nom} : aucun tirage trouvé" + (f" le {date_voulue:%d/%m/%Y}" if date_voulue else ""))
-    return None
+        for t in tirages:
+            valide = (t["date"].year == annee
+                      and len(set(t["numeros"])) == NB_NUMEROS
+                      and len(set(t["etoiles"])) == NB_ETOILES)
+            if valide and t["date"] not in par_date:  # la 1re source a la priorité
+                par_date[t["date"]] = t | {"source": nom}
+                en_ligne |= nom != "fichier local"
+    tirages = [par_date[d] for d in sorted(par_date)]
+    if tirages and en_ligne:
+        enregistrer_historique(annee, tirages)
+    return tirages
+
+
+def resultats_officiels(date_voulue=None):
+    """Renvoie le tirage officiel demandé (ou le plus récent), ou None."""
+    annee = (date_voulue or date.today()).year
+    tirages = tirages_annee(annee)
+    if not tirages and date_voulue is None:
+        # Début d'année : le dernier tirage peut être dans l'année précédente.
+        tirages = tirages_annee(annee - 1, bavard=False)
+    if date_voulue:
+        tirages = [t for t in tirages if t["date"] == date_voulue]
+        if not tirages:
+            print(f"  ⚠ Aucun tirage trouvé le {date_voulue:%d/%m/%Y}")
+    return tirages[-1] if tirages else None
+
+
+def afficher_historique(annee):
+    """Affiche tous les tirages de l'année et quelques statistiques."""
+    print(f"Récupération des tirages {annee}...")
+    tirages = tirages_annee(annee)
+    if not tirages:
+        print(f"Aucun tirage trouvé pour {annee}.")
+        return
+
+    print(f"\n  EuroMillions {annee} : {len(tirages)} tirages\n")
+    print("   N°  Date         Numéros              Étoiles")
+    print("  " + "─" * 50)
+    for i, t in enumerate(tirages, 1):
+        nums = " ".join(f"{n:2d}" for n in t["numeros"])
+        etoiles = " ".join(f"{e:2d}" for e in t["etoiles"])
+        print(f"  {i:3d}  {t['date']:%d/%m/%Y}   {nums}   ★ {etoiles}")
+
+    freq_n = Counter(n for t in tirages for n in t["numeros"])
+    freq_e = Counter(e for t in tirages for e in t["etoiles"])
+    jamais = [n for n in range(1, MAX_NUMERO + 1) if n not in freq_n]
+    print("  " + "─" * 50)
+    print("  Numéros les plus sortis : "
+          + ", ".join(f"{n} ({c}x)" for n, c in freq_n.most_common(5)))
+    print("  Étoiles les plus sorties : "
+          + ", ".join(f"{e} ({c}x)" for e, c in freq_e.most_common(3)))
+    if jamais:
+        print(f"  Numéros jamais sortis : {', '.join(map(str, jamais))}")
+
+    if all(t["source"] != "API EuroMillions" for t in tirages) and tirages[0]["date"] > date(annee, 1, 15):
+        print("  ℹ L'API principale n'a pas répondu : la National Lottery ne couvre que les"
+              " 180 derniers jours, le début de l'année peut manquer.")
+    print(f"\n  Fichier d'historique : {fichier_historique(annee).name}")
 
 
 def demander(message, nb, maxi):
@@ -180,9 +266,15 @@ def main():
     p.add_argument("-e", "--etoiles", nargs=2, type=int, help="les 2 étoiles sorties (1-12)")
     p.add_argument("-d", "--date", type=date.fromisoformat,
                    help="date d'un tirage officiel à retrouver (AAAA-MM-JJ)")
+    p.add_argument("-H", "--historique", nargs="?", type=int, const=date.today().year, metavar="ANNEE",
+                   help="afficher tous les tirages de l'année (par défaut l'année en cours)")
     p.add_argument("--seed", type=int, help="graine aléatoire (pour reproduire une simulation)")
     p.add_argument("--python", action="store_true", help="forcer la version sans numpy")
     args = p.parse_args()
+
+    if args.historique:
+        afficher_historique(args.historique)
+        return
 
     numeros, etoiles = args.numeros, args.etoiles
     if not numeros and not etoiles:
