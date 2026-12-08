@@ -9,6 +9,7 @@ Usage :
     python3 euromillions_simulateur.py 7 12 23 34 45 --etoiles 3 9   # combinaison au choix
     python3 euromillions_simulateur.py --historique        # tous les tirages de l'année
     python3 euromillions_simulateur.py --historique 2025   # ... d'une autre année
+    python3 euromillions_simulateur.py --historique --simuler   # les retrouver tous par simulation
 
 L'historique est enregistré dans historique_euromillions_<année>.csv, à côté
 du script : il sert aussi de secours quand internet n'est pas disponible.
@@ -86,26 +87,128 @@ def simuler_python(cible_n, cible_e, rng, afficher):
             return essais
 
 
-def simuler_numpy(cible_n, cible_e, seed, afficher, lot=200_000):
+def tirer_lot(gen, lot):
+    """
+    Tire un lot de grilles avec numpy et renvoie (masques numéros, masques étoiles).
+    On tire chaque boule dans l'urne et on écarte les grilles où une boule
+    sortirait deux fois : chaque combinaison reste exactement équiprobable,
+    comme un vrai tirage sans remise, mais c'est bien plus rapide à calculer.
+    """
+    n = np.left_shift(np.int64(1), gen.integers(1, MAX_NUMERO + 1, (lot, NB_NUMEROS), dtype=np.int64))
+    e = np.left_shift(np.int64(1), gen.integers(1, MAX_ETOILE + 1, (lot, NB_ETOILES), dtype=np.int64))
+    mn, me = n.sum(axis=1), e.sum(axis=1)
+    distincts = (np.bitwise_or.reduce(n, axis=1) == mn) & (np.bitwise_or.reduce(e, axis=1) == me)
+    return mn[distincts], me[distincts]
+
+
+def simuler_numpy(cible_n, cible_e, seed, afficher, lot=1_000_000):
     """Version vectorisée avec numpy (beaucoup plus rapide)."""
     gen = np.random.default_rng(seed)
-    poids_n = np.left_shift(np.int64(1), np.arange(1, MAX_NUMERO + 1, dtype=np.int64))
-    poids_e = np.left_shift(np.int64(1), np.arange(1, MAX_ETOILE + 1, dtype=np.int64))
     essais = 0
     prochain_affichage = 5_000_000
     while True:
-        # Tirage sans remise : on prend les k plus petites valeurs aléatoires.
-        e = np.argpartition(gen.random((lot, MAX_ETOILE)), NB_ETOILES, axis=1)[:, :NB_ETOILES]
-        ok = np.flatnonzero(poids_e[e].sum(axis=1) == cible_e)
-        if ok.size:
-            n = np.argpartition(gen.random((ok.size, MAX_NUMERO)), NB_NUMEROS, axis=1)[:, :NB_NUMEROS]
-            gagnants = ok[poids_n[n].sum(axis=1) == cible_n]
-            if gagnants.size:
-                return essais + int(gagnants[0]) + 1
-        essais += lot
+        mn, me = tirer_lot(gen, lot)
+        gagnants = np.flatnonzero((me == cible_e) & (mn == cible_n))
+        if gagnants.size:
+            return essais + int(gagnants[0]) + 1
+        essais += mn.size
         if essais >= prochain_affichage:
             afficher(essais)
             prochain_affichage += 5_000_000
+
+
+def cle(masque_n, masque_e):
+    """Une seule clé entière pour une combinaison complète (numéros + étoiles)."""
+    return ((masque_n >> 1) << MAX_ETOILE) | (masque_e >> 1)
+
+
+def simuler_plusieurs(cibles, seed, afficher, forcer_python=False, lot=1_000_000):
+    """
+    Tire des grilles en continu et note, pour chaque combinaison cible,
+    après combien de tirages elle est sortie pour la première fois.
+    Toutes les cibles sont cherchées en même temps dans le même flux de tirages.
+    Renvoie {indice de la cible: nombre de tirages} (partiel si Ctrl+C).
+    """
+    attente = {}
+    for i, (n, e) in enumerate(cibles):
+        attente.setdefault(cle(masque(n), masque(e)), []).append(i)
+    trouves, essais = {}, 0
+    prochain_affichage = 50_000_000
+
+    try:
+        if np is not None and not forcer_python:
+            gen = np.random.default_rng(seed)
+            while attente:
+                cles = cle(*tirer_lot(gen, lot))
+                for pos in np.flatnonzero(np.isin(cles, np.fromiter(attente, dtype=np.int64))):
+                    k = int(cles[pos])
+                    if k in attente:  # première apparition seulement
+                        for i in attente.pop(k):
+                            trouves[i] = essais + int(pos) + 1
+                essais += cles.size
+                if essais >= prochain_affichage:
+                    afficher(essais, len(trouves), len(cibles))
+                    prochain_affichage += 50_000_000
+        else:
+            rng = random.Random(seed)
+            pop_n, pop_e = range(1, MAX_NUMERO + 1), range(1, MAX_ETOILE + 1)
+            while attente:
+                essais += 1
+                k = cle(masque(rng.sample(pop_n, NB_NUMEROS)), masque(rng.sample(pop_e, NB_ETOILES)))
+                if k in attente:
+                    for i in attente.pop(k):
+                        trouves[i] = essais
+                if essais >= prochain_affichage:
+                    afficher(essais, len(trouves), len(cibles))
+                    prochain_affichage += 50_000_000
+    except KeyboardInterrupt:
+        print("\nArrêté avant la fin : résultats partiels.")
+    return trouves
+
+
+def simuler_historique(annee, seed, forcer_python=False):
+    """Retrouve par simulation chacun des tirages officiels de l'année."""
+    print(f"Récupération des tirages {annee}...")
+    tirages = tirages_annee(annee)
+    if not tirages:
+        print(f"Aucun tirage trouvé pour {annee}.")
+        return
+
+    print(f"\nSimulation des {len(tirages)} tirages de {annee}, tous en même temps.")
+    print(f"Chaque combinaison a 1 chance sur {fmt(COMBINAISONS)} de sortir à chaque tirage.")
+    if np is None or forcer_python:
+        print("⚠ Sans numpy, ça peut prendre des heures (pip install numpy).")
+    print("Tirages en cours... (Ctrl+C pour arrêter et voir les résultats partiels)\n")
+
+    debut = time.time()
+
+    def afficher(n, nb_trouves, total):
+        ecoule = time.time() - debut
+        print(f"  {fmt(n):>13} tirages  ({fmt(n / ecoule)}/s)  {nb_trouves}/{total} retrouvés", flush=True)
+
+    trouves = simuler_plusieurs([(t["numeros"], t["etoiles"]) for t in tirages], seed, afficher, forcer_python)
+    duree = time.time() - debut
+
+    print("\n   N°  Date         Numéros              Étoiles    Tirages simulés")
+    print("  " + "─" * 70)
+    for i, t in enumerate(tirages):
+        nums = " ".join(f"{n:2d}" for n in t["numeros"])
+        etoiles = " ".join(f"{e:2d}" for e in t["etoiles"])
+        resultat = fmt(trouves[i]) if i in trouves else "pas encore"
+        print(f"  {i + 1:3d}  {t['date']:%d/%m/%Y}   {nums}   ★ {etoiles}   {resultat:>15}")
+    print("  " + "─" * 70)
+
+    if trouves:
+        valeurs = sorted(trouves.values())
+        moyenne = sum(valeurs) / len(valeurs)
+        rapide = min(trouves, key=trouves.get)
+        lent = max(trouves, key=trouves.get)
+        print(f"  Retrouvés : {len(trouves)}/{len(tirages)} en {duree:.1f} s")
+        print(f"  Le plus rapide : {tirages[rapide]['date']:%d/%m/%Y} après {fmt(trouves[rapide])} tirages")
+        print(f"  Le plus long   : {tirages[lent]['date']:%d/%m/%Y} après {fmt(trouves[lent])} tirages")
+        print(f"  Moyenne        : {fmt(moyenne)} tirages (théorie : {fmt(COMBINAISONS)})")
+        print(f"  En vrai, à 2 tirages par semaine, la moyenne représente ~{fmt(moyenne / 104)} ans de jeu"
+              f" et {fmt(moyenne * 2.5)} € de grilles.")
 
 
 # --------------------------------------------------------------------------
@@ -268,12 +371,19 @@ def main():
                    help="date d'un tirage officiel à retrouver (AAAA-MM-JJ)")
     p.add_argument("-H", "--historique", nargs="?", type=int, const=date.today().year, metavar="ANNEE",
                    help="afficher tous les tirages de l'année (par défaut l'année en cours)")
+    p.add_argument("-s", "--simuler", action="store_true",
+                   help="avec --historique : retrouver par simulation tous les tirages de l'année")
     p.add_argument("--seed", type=int, help="graine aléatoire (pour reproduire une simulation)")
     p.add_argument("--python", action="store_true", help="forcer la version sans numpy")
     args = p.parse_args()
 
+    if args.simuler and not args.historique:
+        args.historique = date.today().year
     if args.historique:
-        afficher_historique(args.historique)
+        if args.simuler:
+            simuler_historique(args.historique, args.seed, args.python)
+        else:
+            afficher_historique(args.historique)
         return
 
     numeros, etoiles = args.numeros, args.etoiles
