@@ -10,6 +10,7 @@ Usage :
     python3 euromillions_simulateur.py --historique        # tous les tirages de l'année
     python3 euromillions_simulateur.py --historique 2025   # ... d'une autre année
     python3 euromillions_simulateur.py --historique --simuler   # les retrouver tous par simulation
+    python3 euromillions_simulateur.py --historique --graphique # graphique des numéros les plus sortis
 
 L'historique est enregistré dans historique_euromillions_<année>.csv, à côté
 du script : il sert aussi de secours quand internet n'est pas disponible.
@@ -322,7 +323,31 @@ def resultats_officiels(date_voulue=None):
     return tirages[-1] if tirages else None
 
 
-def afficher_historique(annee):
+def plus_sortis(freq, nb):
+    """Les nb valeurs les plus sorties, plus celles ex æquo avec la dernière."""
+    classement = sorted(freq.items(), key=lambda x: (-x[1], x[0]))
+    if len(classement) <= nb:
+        return classement
+    seuil = classement[nb - 1][1]
+    return [(v, c) for v, c in classement if c >= seuil]
+
+
+def barres_terminal(freq, maxi, titre, nb_lignes):
+    """Graphique en barres horizontales pour le terminal (les plus sortis en haut)."""
+    print(f"\n  {titre}")
+    if not freq:
+        return
+    haut = max(freq.values())
+    largeur = 40
+    classement = sorted(range(1, maxi + 1), key=lambda v: (-freq.get(v, 0), v))[:nb_lignes]
+    for v in classement:
+        c = freq.get(v, 0)
+        huitiemes = round(c / haut * largeur * 8)
+        barre = "█" * (huitiemes // 8) + ("", "▏", "▎", "▍", "▌", "▋", "▊", "▉")[huitiemes % 8]
+        print(f"  {v:3d} │{barre:<{largeur}} {c}")
+
+
+def afficher_historique(annee, graphique=False):
     """Affiche tous les tirages de l'année et quelques statistiques."""
     print(f"Récupération des tirages {annee}...")
     tirages = tirages_annee(annee)
@@ -343,16 +368,143 @@ def afficher_historique(annee):
     jamais = [n for n in range(1, MAX_NUMERO + 1) if n not in freq_n]
     print("  " + "─" * 50)
     print("  Numéros les plus sortis : "
-          + ", ".join(f"{n} ({c}x)" for n, c in freq_n.most_common(5)))
+          + ", ".join(f"{n} ({c}x)" for n, c in plus_sortis(freq_n, 5)))
     print("  Étoiles les plus sorties : "
-          + ", ".join(f"{e} ({c}x)" for e, c in freq_e.most_common(3)))
+          + ", ".join(f"{e} ({c}x)" for e, c in plus_sortis(freq_e, 2)))
     if jamais:
         print(f"  Numéros jamais sortis : {', '.join(map(str, jamais))}")
+
+    barres_terminal(freq_n, MAX_NUMERO, "Top 10 des numéros les plus sortis", 10)
+    barres_terminal(freq_e, MAX_ETOILE, "Étoiles les plus sorties", 5)
 
     if all(t["source"] != "API EuroMillions" for t in tirages) and tirages[0]["date"] > date(annee, 1, 15):
         print("  ℹ L'API principale n'a pas répondu : la National Lottery ne couvre que les"
               " 180 derniers jours, le début de l'année peut manquer.")
     print(f"\n  Fichier d'historique : {fichier_historique(annee).name}")
+    if graphique:
+        fichier = generer_graphique(annee, tirages)
+        print(f"  Graphique : {fichier.name}  (à ouvrir dans un navigateur)")
+        try:
+            import webbrowser
+            webbrowser.open(fichier.resolve().as_uri())
+        except Exception:
+            pass
+
+
+def svg_barres(freq, maxi, nb_tirages, par_tirage, titre, nb_top):
+    """Graphique SVG en barres verticales : une barre par numéro, les plus sortis mis en avant."""
+    L, H = 880, 300
+    marge_g, marge_d, marge_h, marge_b = 36, 12, 28, 34
+    zone_l, zone_h = L - marge_g - marge_d, H - marge_h - marge_b
+    valeurs = [freq.get(v, 0) for v in range(1, maxi + 1)]
+    attendu = nb_tirages * par_tirage / maxi
+    haut = max(max(valeurs), attendu, 1)
+    pas = max(1, round(haut / 4))
+    graduations = list(range(0, int(haut) + pas, pas))
+    haut = graduations[-1]
+    y = lambda c: marge_h + zone_h * (1 - c / haut)
+    col = zone_l / maxi
+    largeur_barre = max(4, col - 2)  # 2 px d'espace entre les barres
+    top = {v for v, c in plus_sortis(freq, nb_top) if c}
+
+    morceaux = [f'<svg viewBox="0 0 {L} {H}" role="img" aria-label="{titre}">']
+    for g in graduations:  # grille discrète
+        morceaux.append(f'<line class="grille" x1="{marge_g}" x2="{L - marge_d}" y1="{y(g):.1f}" y2="{y(g):.1f}"/>'
+                        f'<text class="axe" x="{marge_g - 6}" y="{y(g) + 4:.1f}" text-anchor="end">{g}</text>')
+    for v, c in enumerate(valeurs, 1):
+        x = marge_g + (v - 1) * col + (col - largeur_barre) / 2
+        classe = "barre top" if v in top else "barre"
+        if c:
+            h = y(0) - y(c)
+            r = min(4, h, largeur_barre / 2)  # bout arrondi de 4 px, ancré sur la base
+            morceaux.append(
+                f'<path class="{classe}" d="M{x:.1f},{y(0):.1f} V{y(c) + r:.1f} '
+                f'Q{x:.1f},{y(c):.1f} {x + r:.1f},{y(c):.1f} H{x + largeur_barre - r:.1f} '
+                f'Q{x + largeur_barre:.1f},{y(c):.1f} {x + largeur_barre:.1f},{y(c) + r:.1f} V{y(0):.1f} Z"/>')
+        if v in top and c:
+            morceaux.append(f'<text class="valeur" x="{x + largeur_barre / 2:.1f}" y="{y(c) - 6:.1f}" '
+                            f'text-anchor="middle">{c}</text>')
+        voisin_top = (v - 1 in top or v + 1 in top) and v not in top
+        if maxi <= 12 or v in top or ((v == 1 or v % 5 == 0) and not voisin_top):
+            morceaux.append(f'<text class="axe{" fort" if v in top else ""}" x="{x + largeur_barre / 2:.1f}" '
+                            f'y="{y(0) + 16:.1f}" text-anchor="middle">{v}</text>')
+        # zone de survol : toute la colonne, plus large que la barre
+        morceaux.append(f'<rect class="survol" x="{marge_g + (v - 1) * col:.1f}" y="{marge_h}" '
+                        f'width="{col:.1f}" height="{zone_h}" data-num="{v}" data-n="{c}"/>')
+    morceaux.append(f'<line class="attendu" x1="{marge_g}" x2="{L - marge_d}" y1="{y(attendu):.1f}" y2="{y(attendu):.1f}"/>'
+                    f'<title>Moyenne attendue : {attendu:.1f}</title>')
+    morceaux.append(f'<line class="base" x1="{marge_g}" x2="{L - marge_d}" y1="{y(0):.1f}" y2="{y(0):.1f}"/></svg>')
+    return "".join(morceaux)
+
+
+def generer_graphique(annee, tirages):
+    """Crée une page HTML autonome avec les fréquences des numéros et des étoiles."""
+    freq_n = Counter(n for t in tirages for n in t["numeros"])
+    freq_e = Counter(e for t in tirages for e in t["etoiles"])
+    nb = len(tirages)
+    periode = f"du {tirages[0]['date']:%d/%m/%Y} au {tirages[-1]['date']:%d/%m/%Y}"
+    lignes = "".join(
+        f"<tr><td>{v}</td><td>{freq_n.get(v, 0)}</td><td>{freq_e.get(v, 0) if v <= MAX_ETOILE else ''}</td></tr>"
+        for v in range(1, MAX_NUMERO + 1))
+    page = f"""<!DOCTYPE html>
+<html lang="fr"><head><meta charset="utf-8">
+<title>EuroMillions {annee} – numéros les plus sortis</title>
+<style>
+  :root {{ --fond:#ffffff; --texte:#191919; --texte2:#666666; --serie:#257de0;
+           --discret:#c9d6e6; --grille:#ececec; --base:#bdbdbd; }}
+  @media (prefers-color-scheme: dark) {{
+    :root {{ --fond:#191919; --texte:#efefef; --texte2:#9c9c9c; --serie:#4a9af0;
+             --discret:#3a4656; --grille:#2a2a2a; --base:#555555; }} }}
+  body {{ background:var(--fond); color:var(--texte); font:14px/1.4 system-ui, sans-serif;
+          max-width:920px; margin:32px auto; padding:0 16px; }}
+  h1 {{ font-size:22px; margin:0 0 4px; }} h2 {{ font-size:16px; margin:32px 0 4px; }}
+  .sous {{ color:var(--texte2); margin:0 0 8px; }}
+  svg {{ width:100%; height:auto; display:block; }}
+  .barre {{ fill:var(--discret); }} .barre.top {{ fill:var(--serie); }}
+  .grille {{ stroke:var(--grille); }} .base {{ stroke:var(--base); }}
+  .attendu {{ stroke:var(--texte2); stroke-dasharray:4 4; }}
+  .axe {{ fill:var(--texte2); font-size:11px; }} .axe.fort {{ fill:var(--texte); font-weight:600; }}
+  .valeur {{ fill:var(--texte); font-size:11px; font-weight:600; }}
+  .survol {{ fill:transparent; cursor:default; }} .survol:hover {{ fill:var(--texte); fill-opacity:.06; }}
+  #bulle {{ position:fixed; pointer-events:none; background:var(--fond); color:var(--texte);
+            border:1px solid var(--base); border-radius:6px; padding:4px 8px; font-size:12px; display:none; }}
+  details {{ margin-top:32px; color:var(--texte2); }}
+  table {{ border-collapse:collapse; margin-top:8px; color:var(--texte); }}
+  td, th {{ padding:2px 12px; text-align:right; border-bottom:1px solid var(--grille); }}
+  .tirets {{ display:inline-block; width:18px; vertical-align:middle; border-top:1px dashed var(--texte2); }}
+  .note {{ color:var(--texte2); font-size:12px; margin-top:24px; }}
+</style></head><body>
+<h1>EuroMillions {annee} : numéros les plus sortis</h1>
+<p class="sous">{nb} tirages officiels, {periode}. En bleu : les 5 numéros et les 2 étoiles
+les plus sortis (ex æquo inclus).</p>
+<h2>Numéros (1 à 50)</h2>
+<p class="sous">Nombre de sorties de chaque numéro · <span class="tirets"></span> moyenne attendue : {nb * NB_NUMEROS / MAX_NUMERO:.1f}</p>
+{svg_barres(freq_n, MAX_NUMERO, nb, NB_NUMEROS, "Sorties par numéro", 5)}
+<h2>Étoiles (1 à 12)</h2>
+<p class="sous">Nombre de sorties de chaque étoile · <span class="tirets"></span> moyenne attendue : {nb * NB_ETOILES / MAX_ETOILE:.1f}</p>
+{svg_barres(freq_e, MAX_ETOILE, nb, NB_ETOILES, "Sorties par étoile", 2)}
+<details><summary>Voir le tableau des fréquences</summary>
+<table><tr><th>N°</th><th>Numéro</th><th>Étoile</th></tr>{lignes}</table></details>
+<p class="note">Rappel : chaque tirage est indépendant. Un numéro souvent sorti n'a pas plus de chances
+de sortir au prochain tirage ; les écarts autour de la moyenne attendue sont dus au hasard.</p>
+<div id="bulle"></div>
+<script>
+  const bulle = document.getElementById("bulle");
+  document.querySelectorAll(".survol").forEach(z => {{
+    z.addEventListener("mousemove", ev => {{
+      const n = +z.dataset.n;
+      bulle.textContent = `N° ${{z.dataset.num}} : ${{n}} sortie${{n > 1 ? "s" : ""}}`;
+      bulle.style.display = "block";
+      bulle.style.left = (ev.clientX + 12) + "px"; bulle.style.top = (ev.clientY - 28) + "px";
+    }});
+    z.addEventListener("mouseleave", () => bulle.style.display = "none");
+  }});
+</script>
+</body></html>
+"""
+    fichier = Path(__file__).with_name(f"graphique_euromillions_{annee}.html")
+    fichier.write_text(page, encoding="utf-8")
+    return fichier
 
 
 def demander(message, nb, maxi):
@@ -371,19 +523,21 @@ def main():
                    help="date d'un tirage officiel à retrouver (AAAA-MM-JJ)")
     p.add_argument("-H", "--historique", nargs="?", type=int, const=date.today().year, metavar="ANNEE",
                    help="afficher tous les tirages de l'année (par défaut l'année en cours)")
+    p.add_argument("-g", "--graphique", action="store_true",
+                   help="avec --historique : créer un graphique HTML des numéros les plus sortis")
     p.add_argument("-s", "--simuler", action="store_true",
                    help="avec --historique : retrouver par simulation tous les tirages de l'année")
     p.add_argument("--seed", type=int, help="graine aléatoire (pour reproduire une simulation)")
     p.add_argument("--python", action="store_true", help="forcer la version sans numpy")
     args = p.parse_args()
 
-    if args.simuler and not args.historique:
+    if (args.simuler or args.graphique) and not args.historique:
         args.historique = date.today().year
     if args.historique:
         if args.simuler:
             simuler_historique(args.historique, args.seed, args.python)
         else:
-            afficher_historique(args.historique)
+            afficher_historique(args.historique, args.graphique)
         return
 
     numeros, etoiles = args.numeros, args.etoiles
