@@ -11,6 +11,8 @@ Usage :
     python3 euromillions_simulateur.py --historique 2025   # ... d'une autre année
     python3 euromillions_simulateur.py --historique --simuler   # les retrouver tous par simulation
     python3 euromillions_simulateur.py --historique --graphique # graphique des numéros les plus sortis
+    python3 euromillions_simulateur.py --grille            # 1 grille avec des numéros de 32 à 50
+    python3 euromillions_simulateur.py --grille 5 --min 40 # 5 grilles avec des numéros de 40 à 50
 
 L'historique est enregistré dans historique_euromillions_<année>.csv, à côté
 du script : il sert aussi de secours quand internet n'est pas disponible.
@@ -29,10 +31,12 @@ import csv
 import io
 import json
 import random
+import secrets
 import sys
 import time
 import urllib.request
 from collections import Counter
+from math import comb
 from datetime import date, datetime
 from pathlib import Path
 
@@ -507,6 +511,40 @@ de sortir au prochain tirage ; les écarts autour de la moyenne attendue sont du
     return fichier
 
 
+def generer_grilles(nb, minimum):
+    """
+    Génère nb grilles différentes, avec des numéros de minimum à 50.
+    Au-dessus de 31, on évite les dates de naissance, très jouées : ça ne change
+    pas les chances de gagner, mais en cas de gain on le partage moins.
+    """
+    if not 1 <= minimum <= MAX_NUMERO - NB_NUMEROS + 1:
+        sys.exit(f"Erreur : --min doit être entre 1 et {MAX_NUMERO - NB_NUMEROS + 1}.")
+    rng = secrets.SystemRandom()  # vrai hasard du système, pas de graine
+    pop_n, pop_e = range(minimum, MAX_NUMERO + 1), range(1, MAX_ETOILE + 1)
+    possibles = comb(len(pop_n), NB_NUMEROS) * comb(MAX_ETOILE, NB_ETOILES)
+    if nb > possibles:
+        sys.exit(f"Erreur : il n'existe que {fmt(possibles)} grilles différentes avec des numéros"
+                 f" de {minimum} à {MAX_NUMERO}.")
+
+    grilles = set()
+    while len(grilles) < nb:
+        grilles.add((tuple(sorted(rng.sample(pop_n, NB_NUMEROS))),
+                     tuple(sorted(rng.sample(pop_e, NB_ETOILES)))))
+
+    print(f"\n  {nb} grille{'s' if nb > 1 else ''} EuroMillions, numéros de {minimum} à {MAX_NUMERO}\n")
+    for i, (nums, etoiles) in enumerate(sorted(grilles), 1):
+        print(f"  {i:3d}.  {' - '.join(f'{n:2d}' for n in nums)}   ★ {' - '.join(f'{e:2d}' for e in etoiles)}")
+    print(f"\n  Chaque grille : 1 chance sur {fmt(COMBINAISONS)} de gagner le jackpot,"
+          " comme n'importe quelle autre.")
+    if nb > 1:
+        print(f"  Avec {nb} grilles : {nb} chances sur {fmt(COMBINAISONS)}, pour {fmt_euros(nb * 2.5)} par tirage.")
+    print("  Joue seulement ce que tu peux te permettre de perdre.")
+
+
+def fmt_euros(montant):
+    return f"{montant:,.2f} €".replace(",", " ").replace(".", ",")
+
+
 def demander(message, nb, maxi):
     try:
         saisie = input(f"{message} ({nb} nombres entre 1 et {maxi}, séparés par des espaces) : ")
@@ -530,10 +568,19 @@ def main():
                    help="avec --historique : créer un graphique HTML des numéros les plus sortis")
     p.add_argument("-s", "--simuler", action="store_true",
                    help="avec --historique : retrouver par simulation tous les tirages de l'année")
+    p.add_argument("-G", "--grille", nargs="?", type=int, const=1, metavar="NB",
+                   help="générer NB grilles au hasard (1 par défaut), numéros au-dessus de 31")
+    p.add_argument("--min", type=int, default=32, metavar="N",
+                   help="avec --grille : plus petit numéro autorisé (32 par défaut)")
     p.add_argument("--seed", type=int, help="graine aléatoire (pour reproduire une simulation)")
     p.add_argument("--python", action="store_true", help="forcer la version sans numpy")
     args = p.parse_args()
 
+    if args.grille is not None:
+        if args.grille < 1:
+            sys.exit("Erreur : le nombre de grilles doit être au moins 1.")
+        generer_grilles(args.grille, args.min)
+        return
     if (args.simuler or args.graphique) and not args.historique:
         args.historique = date.today().year
     if args.historique:
