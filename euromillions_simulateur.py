@@ -508,7 +508,10 @@ de sortir au prochain tirage ; les écarts autour de la moyenne attendue sont du
 
 
 def demander(message, nb, maxi):
-    saisie = input(f"{message} ({nb} nombres entre 1 et {maxi}, séparés par des espaces) : ")
+    try:
+        saisie = input(f"{message} ({nb} nombres entre 1 et {maxi}, séparés par des espaces) : ")
+    except EOFError:
+        sys.exit("\nErreur : aucune combinaison saisie (donne-la en arguments, ex. 7 12 23 34 45 -e 3 9).")
     try:
         return [int(x) for x in saisie.replace(",", " ").split()]
     except ValueError:
