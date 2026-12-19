@@ -13,6 +13,7 @@ Usage :
     python3 euromillions_simulateur.py --historique --graphique # graphique des numéros les plus sortis
     python3 euromillions_simulateur.py --grille            # 1 grille avec des numéros de 32 à 50
     python3 euromillions_simulateur.py --grille 5 --min 40 # 5 grilles avec des numéros de 40 à 50
+    python3 euromillions_simulateur.py --tester            # les « numéros les plus sortis » gagnent-ils plus ?
 
 L'historique est enregistré dans historique_euromillions_<année>.csv, à côté
 du script : il sert aussi de secours quand internet n'est pas disponible.
@@ -36,8 +37,9 @@ import sys
 import time
 import urllib.request
 from collections import Counter
+from functools import lru_cache
 from math import comb
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 NB_NUMEROS, MAX_NUMERO = 5, 50
@@ -224,6 +226,7 @@ URL_API = "https://euromillions.api.pedromealha.dev/v1/draws?year={annee}"
 URL_CSV_UK = "https://www.national-lottery.co.uk/results/euromillions/draw-history/csv"
 
 
+@lru_cache(maxsize=None)  # une seule fois par adresse (les erreurs ne sont pas gardées)
 def telecharger(url):
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (simulateur-euromillions)"})
     with urllib.request.urlopen(req, timeout=15) as rep:
@@ -545,6 +548,111 @@ def fmt_euros(montant):
     return f"{montant:,.2f} €".replace(",", " ").replace(".", ",")
 
 
+# --------------------------------------------------------------------------
+# Test des stratégies sur les tirages passés
+# --------------------------------------------------------------------------
+
+# Rangs de gain EuroMillions : (bons numéros, bonnes étoiles) -> rang (1 = jackpot)
+RANGS = {(5, 2): 1, (5, 1): 2, (5, 0): 3, (4, 2): 4, (4, 1): 5, (3, 2): 6, (4, 0): 7,
+         (2, 2): 8, (3, 1): 9, (3, 0): 10, (1, 2): 11, (2, 1): 12, (2, 0): 13}
+
+
+def tirages_simules(nb, seed):
+    """Tirages parfaitement équitables, pour tester sans internet."""
+    rng = random.Random(seed)
+    debut = date(2004, 2, 13)
+    return [{"date": debut + timedelta(days=3 * i + i // 2),  # ~2 tirages par semaine
+             "numeros": sorted(rng.sample(range(1, MAX_NUMERO + 1), NB_NUMEROS)),
+             "etoiles": sorted(rng.sample(range(1, MAX_ETOILE + 1), NB_ETOILES))}
+            for i in range(nb)]
+
+
+def choisir(freq, maxi, nb, sens):
+    """Les nb valeurs les plus (sens=-1) ou les moins (sens=+1) sorties ; égalité -> plus petit numéro."""
+    return sorted(range(1, maxi + 1), key=lambda v: (sens * freq.get(v, 0), v))[:nb]
+
+
+def tester_strategies(tirages, seed=None, echauffement=50, hasard_par_tirage=200):
+    """
+    Rejoue chaque tirage passé : avant chaque tirage, chaque stratégie choisit
+    sa grille en ne regardant QUE les tirages précédents, puis on compte ses bons numéros.
+    """
+    rng = random.Random(seed)
+    pop_n, pop_e = range(1, MAX_NUMERO + 1), range(1, MAX_ETOILE + 1)
+    noms = ["Les plus sortis", "Les moins sortis (« en retard »)", "Grille fixe (1-2-3-4-5 ★ 1-2)",
+            "Au hasard"]
+    stats = {nom: {"grilles": 0, "numeros": 0, "etoiles": 0, "gagnantes": 0, "rangs": Counter()}
+             for nom in noms}
+    freq_n, freq_e = Counter(), Counter()
+
+    def noter(nom, nums, etoiles, tirage, poids=1):
+        bn = len(set(nums) & set(tirage["numeros"]))
+        be = len(set(etoiles) & set(tirage["etoiles"]))
+        st = stats[nom]
+        st["grilles"] += poids
+        st["numeros"] += bn * poids
+        st["etoiles"] += be * poids
+        if (bn, be) in RANGS:
+            st["gagnantes"] += poids
+            st["rangs"][RANGS[(bn, be)]] += poids
+
+    for i, t in enumerate(tirages):
+        if i >= echauffement:
+            noter(noms[0], choisir(freq_n, MAX_NUMERO, 5, -1), choisir(freq_e, MAX_ETOILE, 2, -1), t)
+            noter(noms[1], choisir(freq_n, MAX_NUMERO, 5, +1), choisir(freq_e, MAX_ETOILE, 2, +1), t)
+            noter(noms[2], [1, 2, 3, 4, 5], [1, 2], t)
+            for _ in range(hasard_par_tirage):  # beaucoup de grilles au hasard : moyenne plus fiable
+                noter(noms[3], rng.sample(pop_n, 5), rng.sample(pop_e, 2), t, poids=1 / hasard_par_tirage)
+        freq_n.update(t["numeros"])
+        freq_e.update(t["etoiles"])
+    return stats
+
+
+def afficher_test(depuis, nb_simules, seed):
+    if nb_simules:
+        tirages = tirages_simules(nb_simules, seed)
+        origine = f"{fmt(len(tirages))} tirages SIMULÉS (parfaitement équitables)"
+    else:
+        print(f"Récupération des tirages officiels depuis {depuis}...")
+        tirages = []
+        for annee in range(depuis, date.today().year + 1):
+            tirages += tirages_annee(annee, bavard=False)
+        if len(tirages) < 100:
+            print(f"Seulement {len(tirages)} tirages officiels récupérés : pas assez pour un test fiable.")
+            print("Vérifie ta connexion internet, ou lance le test sur des tirages simulés :")
+            print("    python3 euromillions_simulateur.py --tester --simules 2000")
+            return
+        origine = (f"{fmt(len(tirages))} tirages officiels, du {tirages[0]['date']:%d/%m/%Y}"
+                   f" au {tirages[-1]['date']:%d/%m/%Y}")
+
+    echauffement = 50
+    stats = tester_strategies(tirages, seed, echauffement)
+    nb_joues = len(tirages) - echauffement
+    # Ce qu'on attend en théorie de n'importe quelle grille :
+    attendu_n, attendu_e = NB_NUMEROS * NB_NUMEROS / MAX_NUMERO, NB_ETOILES * NB_ETOILES / MAX_ETOILE
+
+    print(f"\n  Test sur {origine}")
+    print(f"  Chaque stratégie joue 1 grille à chacun des {fmt(nb_joues)} derniers tirages,")
+    print("  en ne connaissant que les tirages d'avant (comme un vrai joueur).\n")
+    print(f"  {'Stratégie':<34} {'Bons n°':>8} {'Bonnes ★':>9} {'Grilles gagnantes':>18}  Meilleur gain")
+    print("  " + "─" * 86)
+    for nom, st in stats.items():
+        g = st["grilles"]
+        meilleur = f"rang {min(st['rangs'])}" if st["rangs"] else "aucun"
+        if nom == "Au hasard":
+            meilleur = "—"
+        print(f"  {nom:<34} {st['numeros'] / g:>8.3f} {st['etoiles'] / g:>9.3f}"
+              f" {st['gagnantes'] / g:>17.1%}  {meilleur}")
+    print("  " + "─" * 86)
+    print(f"  {'Théorie (n’importe quelle grille)':<34} {attendu_n:>8.3f} {attendu_e:>9.3f} {'≈ 7,7 %':>18}")
+    print("""
+  Bons n° / Bonnes ★ : moyenne par grille. Grilles gagnantes : au moins le dernier rang
+  (2 bons numéros, ou 1 numéro + 2 étoiles). Rang 1 = jackpot, rang 13 = plus petit gain.
+
+  Les écarts entre stratégies ne sont que du bruit : relance avec une autre période
+  ou un autre --seed, et le classement change. Aucune ne bat le hasard durablement.""")
+
+
 def demander(message, nb, maxi):
     try:
         saisie = input(f"{message} ({nb} nombres entre 1 et {maxi}, séparés par des espaces) : ")
@@ -568,6 +676,12 @@ def main():
                    help="avec --historique : créer un graphique HTML des numéros les plus sortis")
     p.add_argument("-s", "--simuler", action="store_true",
                    help="avec --historique : retrouver par simulation tous les tirages de l'année")
+    p.add_argument("-T", "--tester", action="store_true",
+                   help="tester les stratégies (plus sortis, en retard, hasard) sur les tirages passés")
+    p.add_argument("--depuis", type=int, default=2004, metavar="ANNEE",
+                   help="avec --tester : première année de tirages officiels (2004 par défaut)")
+    p.add_argument("--simules", type=int, metavar="NB",
+                   help="avec --tester : utiliser NB tirages simulés au lieu des vrais (sans internet)")
     p.add_argument("-G", "--grille", nargs="?", type=int, const=1, metavar="NB",
                    help="générer NB grilles au hasard (1 par défaut), numéros au-dessus de 31")
     p.add_argument("--min", type=int, default=32, metavar="N",
@@ -576,6 +690,9 @@ def main():
     p.add_argument("--python", action="store_true", help="forcer la version sans numpy")
     args = p.parse_args()
 
+    if args.tester:
+        afficher_test(args.depuis, args.simules, args.seed)
+        return
     if args.grille is not None:
         if args.grille < 1:
             sys.exit("Erreur : le nombre de grilles doit être au moins 1.")
